@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>قيثارة الهواء</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;overscroll-behavior:none;background:#101a33;color:#fff6e5;font-family:system-ui,"Segoe UI",Tahoma,sans-serif;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+canvas{position:fixed;top:0;left:0;width:100%;height:100%;display:block;touch-action:none}
+#panel{position:fixed;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;gap:10px;padding:12px 16px;padding-bottom:calc(12px + env(safe-area-inset-bottom,0px));background:#101a33d9}
+h1{position:fixed;top:calc(8px + env(safe-area-inset-top,0px));right:16px;font-size:18px;margin:0;pointer-events:none;text-shadow:0 1px 4px #000}
+p{margin:0;width:100%;font-size:14px;line-height:1.6;text-align:center}
+button{flex:1;min-height:48px;font:inherit;border:0;border-radius:10px;background:#ffc857;color:#101a33;cursor:pointer;touch-action:manipulation}
+button:disabled{opacity:.6}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<h1>قيثارة الهواء</h1>
+<div id="panel">
+  <p id="msg">اسحب بإصبعك لرسم وتر ثم مرّره عليه، أو شغّل الكاميرا.</p>
+  <button id="start">شغّل الكاميرا</button>
+  <button id="clear">امسح الأوتار</button>
+</div>
+<script>
+const V='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL='https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const $=id=>document.getElementById(id);
+const c=$('c'),g=c.getContext('2d'),video=document.createElement('video');
+video.muted=true;video.playsInline=true;video.setAttribute('playsinline','');
+const BONES=[[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
+const NOTES=[130.8,146.8,164.8,196,220,261.6,293.7,329.6,392,440,523.3,587.3,659.3,784];
+let audio,tracker,strings=[],draft=null,prev={},pinched={},lastTime=-1,hands=[],W=0,H=0;
+const touches=new Map();
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+
+// يجب فتح الصوت من داخل لمسة المستخدم
+function unlock(){
+  try{
+    if(navigator.audioSession)navigator.audioSession.type='playback';
+    audio=audio||new (window.AudioContext||window.webkitAudioContext)();
+    if(audio.state!=='running')audio.resume();
+  }catch(e){}
+}
+function addString(a,b){
+  const big=Math.max(W,H),l=dist(a,b);
+  if(l<big*.1)return;
+  const k=Math.max(0,Math.min(1,1-(l-big*.1)/(big*.7)));
+  strings.push({a,b,freq:NOTES[Math.round(k*(NOTES.length-1))],hit:0});
+  if(strings.length>10)strings.shift();
+}
+function pluck(s){
+  if(!audio)return;
+  const now=performance.now();
+  if(now-s.hit<150)return;
+  s.hit=now;
+  const rate=audio.sampleRate,len=rate*1.5|0,n=Math.round(rate/s.freq);
+  const buf=audio.createBuffer(1,len,rate),d=buf.getChannelData(0);
+  for(let i=0;i<len;i++)d[i]=i<n?Math.random()*2-1:(d[i-n]+d[i-n+1])*.498;
+  const src=audio.createBufferSource(),vol=audio.createGain();
+  vol.gain.value=.35;src.buffer=buf;src.connect(vol);vol.connect(audio.destination);src.start();
+}
+// هل عبرت حركة الإصبع (p→q) الوتر (a→b)؟
+function crosses(p,q,a,b){
+  const s=(u,v,w)=>Math.sign((v.x-u.x)*(w.y-u.y)-(v.y-u.y)*(w.x-u.x));
+  return s(p,q,a)!==s(p,q,b)&&s(a,b,p)!==s(a,b,q);
+}
+function line(a,b,color,width,wave=0){
+  const len=dist(a,b)||1,off=wave*Math.sin(performance.now()/18);
+  g.beginPath();g.moveTo(a.x,a.y);
+  g.quadraticCurveTo((a.x+b.x)/2-(b.y-a.y)/len*off,(a.y+b.y)/2+(b.x-a.x)/len*off,b.x,b.y);
+  g.strokeStyle=color;g.lineWidth=width;g.shadowColor=color;g.shadowBlur=18;g.stroke();g.shadowBlur=0;
+}
+// يطابق نقاط اليد مع صورة الكاميرا المقصوصة لتملأ الشاشة
+function cover(){
+  const k=Math.max(W/video.videoWidth,H/video.videoHeight),w=video.videoWidth*k,h=video.videoHeight*k;
+  return {x:(W-w)/2,y:(H-h)/2,w,h};
+}
+function handle(found,sides){
+  const pins=[],tips={},r=cover();
+  hands=found.map((lm,i)=>{
+    const id=sides[i]?.[0]?.categoryName||i;
+    const pts=lm.map(p=>({x:r.x+(1-p.x)*r.w,y:r.y+p.y*r.h}));
+    // عتبتان مختلفتان حتى لا ترتعش القرصة
+    const ratio=dist(pts[4],pts[8])/(dist(pts[0],pts[9])||1);
+    pinched[id]=ratio<(pinched[id]?.5:.3);
+    if(pinched[id])pins.push({x:(pts[4].x+pts[8].x)/2,y:(pts[4].y+pts[8].y)/2});
+    else [8,12].forEach(j=>tips[id+j]=pts[j]);
+    return pts;
+  });
+  if(pins.length===2)draft=pins;
+  else if(draft&&pins.length===0){addString(...draft);draft=null;}
+  for(const key in tips)if(prev[key])strings.forEach(s=>{if(crosses(prev[key],tips[key],s.a,s.b))pluck(s)});
+  prev=tips;
+}
+function frame(){
+  requestAnimationFrame(frame);
+  g.clearRect(0,0,W,H);
+  if(tracker&&video.readyState>=2&&video.videoWidth){
+    const r=cover();
+    g.save();g.translate(W,0);g.scale(-1,1);g.drawImage(video,W-r.x-r.w,r.y,r.w,r.h);g.restore();
+    if(video.currentTime!==lastTime){
+      lastTime=video.currentTime;
+      const res=tracker.detectForVideo(video,performance.now());
+      handle(res.landmarks,res.handedness||res.handednesses||[]);
+    }
+  }
+  hands.forEach(pts=>{
+    BONES.forEach(f=>f.slice(1).forEach((j,k)=>line(pts[f[k]],pts[j],'#ff6b6b',2)));
+    g.fillStyle='#ffc857';pts.forEach(p=>g.fillRect(p.x-3,p.y-3,6,6));
+  });
+  strings.forEach(s=>{
+    const age=performance.now()-s.hit;
+    line(s.a,s.b,s.hit&&age<600?'#ffc857':'#fff6e5',4,s.hit?Math.max(0,18*(1-age/600)):0);
+  });
+  if(draft)line(draft[0],draft[1],'#7ee8fa',4);
+  touches.forEach(t=>{if(!t.played)line(t.start,t.last,'#7ee8fa',4)});
+}
+// يضبط اللوحة على الشاشة ويحافظ على أماكن الأوتار عند تدوير الجوال
+function resize(){
+  const w=innerWidth,h=innerHeight,d=Math.min(devicePixelRatio||1,2);
+  if(W)strings.forEach(s=>['a','b'].forEach(e=>s[e]={x:s[e].x*w/W,y:s[e].y*h/H}));
+  W=w;H=h;c.width=w*d;c.height=h*d;g.setTransform(d,0,0,d,0,0);
+  g.lineCap='round';prev={};draft=null;touches.clear();
+}
+addEventListener('resize',resize);
+// اللمس: السحب فوق وتر يعزفه، والسحب في مكان فارغ يرسم وتراً
+const point=e=>({x:e.clientX,y:e.clientY});
+c.onpointerdown=e=>{
+  unlock();c.setPointerCapture(e.pointerId);
+  touches.set(e.pointerId,{start:point(e),last:point(e),played:false});
+};
+c.onpointermove=e=>{
+  const t=touches.get(e.pointerId);if(!t)return;
+  const p=point(e);
+  strings.forEach(s=>{if(crosses(t.last,p,s.a,s.b)){t.played=true;pluck(s)}});
+  t.last=p;
+};
+c.onpointerup=e=>{
+  unlock();
+  const t=touches.get(e.pointerId);
+  if(t&&!t.played)addString(t.start,t.last);
+  touches.delete(e.pointerId);
+};
+c.onpointercancel=e=>touches.delete(e.pointerId);
+resize();frame();
+$('start').onclick=async()=>{
+  unlock();
+  $('start').disabled=true;$('msg').textContent='جارٍ التحميل… قد يستغرق دقيقة أول مرة.';
+  let stream;
+  try{
+    if(!navigator.mediaDevices?.getUserMedia)throw {name:'NoCamera'};
+    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'user',width:{ideal:640},height:{ideal:480}}});
+    video.srcObject=stream;await video.play();
+    const {HandLandmarker,FilesetResolver}=await import(V+'/vision_bundle.mjs');
+    const files=await FilesetResolver.forVisionTasks(V+'/wasm');
+    const make=delegate=>HandLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:MODEL,delegate},runningMode:'VIDEO',numHands:2});
+    try{tracker=await make('GPU')}catch(e){tracker=await make('CPU')}
+    $('msg').textContent='ثبّت الجوال أمامك. اقرص بيديك وباعد بينهما ثم اترك لصنع وتر، ومرّر سبابتك عليه.';
+    $('start').hidden=true;
+  }catch(e){
+    stream?.getTracks().forEach(t=>t.stop());
+    $('start').disabled=false;
+    $('msg').textContent='تعذّر تشغيل الكاميرا ('+e.name+'). افتح الصفحة برابط https واسمح بالكاميرا. العزف باللمس يعمل.';
+  }
+};
+$('clear').onclick=()=>strings=[];
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&tracker)video.play().catch(()=>{})});
+</script>
+</body>
+</html>
